@@ -73,7 +73,12 @@ class Dataset_ASVspoof2019_train(Dataset):
 
     def __getitem__(self, index):
         key = self.list_IDs[index]
-        X, _ = sf.read(str(self.base_dir / f"flac/{key}.flac"))
+        file_path = self.base_dir / "flac" / f"{key}.flac"
+        if not file_path.is_file():
+            raise FileNotFoundError(
+                f"Missing audio file for {key}: {file_path}"
+            )
+        X, _ = sf.read(str(file_path))
         X_pad = pad_random(X, self.cut)
         x_inp = Tensor(X_pad)
         y = self.labels[key]
@@ -93,7 +98,12 @@ class Dataset_ASVspoof2019_devNeval(Dataset):
 
     def __getitem__(self, index):
         key = self.list_IDs[index]
-        X, _ = sf.read(str(self.base_dir / f"flac/{key}.flac"))
+        file_path = self.base_dir / "flac" / f"{key}.flac"
+        if not file_path.is_file():
+            raise FileNotFoundError(
+                f"Missing audio file for {key}: {file_path}"
+            )
+        X, _ = sf.read(str(file_path))
         X_pad = pad(X, self.cut)
         x_inp = Tensor(X_pad)
         return x_inp, key

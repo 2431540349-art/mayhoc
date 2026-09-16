@@ -14,7 +14,7 @@ import warnings
 from importlib import import_module
 from pathlib import Path
 from shutil import copy
-from typing import Dict, List, Union
+from typing import Any, Dict, Optional, Tuple, Union
 
 import torch
 import torch.nn as nn
@@ -37,9 +37,9 @@ def main(args: argparse.Namespace) -> None:
     """
     # load experiment configurations
     with open(args.config, "r") as f_json:
-        config = json.loads(f_json.read())
-    model_config = config["model_config"]
-    optim_config = config["optim_config"]
+        config: Dict[str, Any] = json.load(f_json)
+    model_config: Dict[str, Any] = config["model_config"]
+    optim_config: Dict[str, Any] = config["optim_config"]
     optim_config["epochs"] = config["num_epochs"]
     track = config["track"]
     assert track in ["LA", "PA", "DF"], "Invalid track given"
@@ -78,10 +78,10 @@ def main(args: argparse.Namespace) -> None:
     copy(args.config, model_tag / "config.conf")
 
     # set device
-    device = "cuda" if torch.cuda.is_available() else "cpu"
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print("Device: {}".format(device))
-    if device == "cpu":
-        raise ValueError("GPU not detected!")
+    if device.type == "cpu":
+        print("Warning: GPU not detected, running on CPU. This will be much slower.")
 
     # define model architecture
     model = get_model(model_config, device)
@@ -119,6 +119,7 @@ def main(args: argparse.Namespace) -> None:
     best_dev_tdcf = 0.05
     best_eval_tdcf = 1.
     n_swa_update = 0  # number of snapshots of model to use in SWA
+    epoch = -1
     f_log = open(model_tag / "metric_log.txt", "a")
     f_log.write("=" * 5 + "\n")
 
@@ -209,7 +210,7 @@ def main(args: argparse.Namespace) -> None:
         best_eval_eer, best_eval_tdcf))
 
 
-def get_model(model_config: Dict, device: torch.device):
+def get_model(model_config: Dict[str, Any], device: torch.device):
     """Define DNN model architecture"""
     module = import_module("models.{}".format(model_config["architecture"]))
     _model = getattr(module, "Model")
@@ -221,9 +222,10 @@ def get_model(model_config: Dict, device: torch.device):
 
 
 def get_loader(
-        database_path: str,
+    database_path: Path,
         seed: int,
-        config: dict) -> List[torch.utils.data.DataLoader]:
+    config: Dict[str, Any]
+    ) -> Tuple[DataLoader, DataLoader, DataLoader]:
     """Make PyTorch DataLoaders for train / developement / evaluation"""
     track = config["track"]
     prefix_2019 = "ASVspoof2019.{}".format(track)
@@ -292,8 +294,8 @@ def produce_evaluation_file(
     data_loader: DataLoader,
     model,
     device: torch.device,
-    save_path: str,
-    trial_path: str) -> None:
+    save_path: Path,
+    trial_path: Path) -> None:
     """Perform evaluation and save the score to a file"""
     model.eval()
     with open(trial_path, "r") as f_trl:
@@ -323,8 +325,8 @@ def train_epoch(
     model,
     optim: Union[torch.optim.SGD, torch.optim.Adam],
     device: torch.device,
-    scheduler: torch.optim.lr_scheduler,
-    config: argparse.Namespace):
+    scheduler: Optional[Any],
+    config: Dict[str, Any]):
     """Train the model for one epoch"""
     running_loss = 0
     num_total = 0.0
@@ -347,10 +349,10 @@ def train_epoch(
         batch_loss.backward()
         optim.step()
 
-        if config["optim_config"]["scheduler"] in ["cosine", "keras_decay"]:
-            scheduler.step()
-        elif scheduler is None:
+        if scheduler is None:
             pass
+        elif config["optim_config"]["scheduler"] in ["cosine", "keras_decay"]:
+            scheduler.step()
         else:
             raise ValueError("scheduler error, got:{}".format(scheduler))
 

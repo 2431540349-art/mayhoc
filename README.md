@@ -1,85 +1,133 @@
 # AASIST
 
-This repository provides the overall framework for training and evaluating audio anti-spoofing systems proposed in ['AASIST: Audio Anti-Spoofing using Integrated Spectro-Temporal Graph Attention Networks'](https://arxiv.org/abs/2110.01200)
+Kho lưu trữ này cung cấp framework tổng quát để huấn luyện và đánh giá các hệ thống phát hiện âm thanh giả mạo, được đề xuất trong bài báo ['AASIST: Audio Anti-Spoofing using Integrated Spectro-Temporal Graph Attention Networks'](https://arxiv.org/abs/2110.01200).
 
-### Getting started
-`requirements.txt` must be installed for execution. We state our experiment environment for those who prefer to simulate as similar as possible. 
-- Installing dependencies
+### Bắt đầu
+`requirements.txt` phải được cài đặt trước khi chạy. Dưới đây là môi trường thử nghiệm mà nhóm đã dùng để mô phỏng gần nhất với cấu hình gốc.
+
+#### 1) Tạo môi trường ảo và cài đặt dependencies
+Windows (PowerShell):
 ```
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
+pip install tensorboard
 ```
-- Our environment (for GPU training)
-  - Based on a docker image: `pytorch:1.6.0-cuda10.1-cudnn7-runtime`
-  - GPU: 1 NVIDIA Tesla V100
-    - About 16GB is required to train AASIST using a batch size of 24
-  - gpu-driver: 418.67
 
-### Data preparation
-We train/validate/evaluate AASIST using the ASVspoof 2019 logical access dataset [4].
+Linux/macOS:
+```
+python -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+pip install tensorboard
+```
+
+- Môi trường thử nghiệm cho huấn luyện bằng GPU
+  - Dựa trên Docker image: `pytorch:1.6.0-cuda10.1-cudnn7-runtime`
+  - GPU: 1 NVIDIA Tesla V100
+    - Cần khoảng 16GB VRAM để huấn luyện AASIST với batch size 24
+  - driver GPU: 418.67
+
+#### 2) Chuẩn bị dữ liệu
+Chúng ta huấn luyện, validate và đánh giá AASIST trên bộ dữ liệu ASVspoof 2019 logical access [4].
+
+Tải dữ liệu tự động bằng script có sẵn:
 ```
 python ./download_dataset.py
 ```
-(Alternative) Manual preparation is available via 
+
+Nếu script không hoạt động trên Windows vì file zip không giải nén được, hãy làm theo các bước sau:
+1. Xóa file `LA.zip` đang tải nửa chừng nếu nó bị hỏng.
+2. Tải file thủ công từ trang dữ liệu chính thức.
+3. Giải nén bằng PowerShell hoặc 7-Zip:
+```
+Expand-Archive -Path .\LA.zip -DestinationPath .\
+```
+hoặc
+```
+7z x LA.zip
+```
+4. Kiểm tra xem thư mục dữ liệu đã tồn tại đúng cấu trúc:
+```
+LA/
+  ASVspoof2019_LA_cm_protocols/
+  ASVspoof2019_LA_dev/
+  ASVspoof2019_LA_eval/
+  ASVspoof2019_LA_train/
+```
+
+(Cách khác) Có thể chuẩn bị dữ liệu thủ công theo hướng dẫn sau:
 - ASVspoof2019 dataset: https://datashare.ed.ac.uk/handle/10283/3336
-  1. Download `LA.zip` and unzip it
-  2. Set your dataset directory in the configuration file
+  1. Tải `LA.zip` về và giải nén vào thư mục gốc dự án
+  2. Thiết lập đường dẫn dữ liệu trong file cấu hình tương ứng
 
-### Training 
-The `main.py` includes train/validation/evaluation.
+#### 3) Chạy trên CPU khi máy không có GPU
+Dự án này mong đợi có CUDA/GPU. Nếu máy không có GPU, code sẽ in cảnh báo và chạy trên CPU, nhưng quá trình huấn luyện và đánh giá sẽ chậm hơn rất nhiều.
 
-To train AASIST [1]:
+```
+python main.py --eval --config ./config/AASIST.conf
+```
+
+Nếu máy bạn không hỗ trợ CUDA, phần này có thể vẫn chạy được nhưng không phải môi trường khuyến nghị cho huấn luyện.
+
+### Huấn luyện
+File `main.py` bao gồm các bước huấn luyện, validate và đánh giá.
+
+Để huấn luyện AASIST [1]:
 ```
 python main.py --config ./config/AASIST.conf
 ```
-To train AASIST-L [1]:
+
+Để huấn luyện AASIST-L [1]:
 ```
 python main.py --config ./config/AASIST-L.conf
 ```
 
-#### Training baselines
+#### Huấn luyện mô hình baseline
+Chúng ta cũng hỗ trợ huấn luyện các mô hình gốc RawNet2[2] và RawGAT-ST[3].
 
-We additionally enabled the training of RawNet2[2] and RawGAT-ST[3]. 
-
-To Train RawNet2 [2]:
+Để huấn luyện RawNet2 [2]:
 ```
 python main.py --config ./config/RawNet2_baseline.conf
 ```
 
-To train RawGAT-ST [3]:
+Để huấn luyện RawGAT-ST [3]:
 ```
 python main.py --config ./config/RawGATST_baseline.conf
 ```
 
-### Pre-trained models
-We provide pre-trained AASIST and AASIST-L.
+### Mô hình tiền huấn luyện
+Chúng ta cung cấp các mô hình AASIST và AASIST-L đã được huấn luyện sẵn.
 
-To evaluate AASIST [1]:
-- It shows `EER: 0.83%`, `min t-DCF: 0.0275`
+Để đánh giá AASIST [1]:
+- Kết quả thường là `EER: 0.83%`, `min t-DCF: 0.0275`
 ```
 python main.py --eval --config ./config/AASIST.conf
 ```
-To evaluate AASIST-L [1]:
-- It shows `EER: 0.99%`, `min t-DCF: 0.0309`
-- Model has `85,306` parameters
+
+Để đánh giá AASIST-L [1]:
+- Kết quả thường là `EER: 0.99%`, `min t-DCF: 0.0309`
+- Mô hình có `85,306` tham số
 ```
 python main.py --eval --config ./config/AASIST-L.conf
 ```
 
+### Phát triển mô hình tuỳ chỉnh
+Chỉ cần thêm một file cấu hình và một kiến trúc mô hình, bạn có thể huấn luyện và đánh giá mô hình riêng của mình.
 
-### Developing custom models
-Simply by adding a configuration file and a model architecture, one can train and evaluate their models.
-
-To train a custom model:
+Để huấn luyện mô hình tuỳ chỉnh:
 ```
-1. Define your model
-  - The model should be a class named "Model"
-2. Make a configuration by modifying "model_config"
-  - architecture: filename of your model.
-  - hyper-parameters to be tuned can be also passed using variables in "model_config"
-3. run python main.py --config {CUSTOM_CONFIG_NAME}
+1. Định nghĩa mô hình của bạn
+  - Mô hình cần có class tên là "Model"
+2. Tạo file cấu hình bằng cách chỉnh sửa "model_config"
+  - architecture: tên file mô hình
+  - các tham số hyper-parameter có thể được truyền qua biến trong "model_config"
+3. Chạy: python main.py --config {CUSTOM_CONFIG_NAME}
 ```
+### Chạy 
+python app_gui.py
 
-### License
+### Giấy phép
 ```
 Copyright (c) 2021-present NAVER Corp.
 
@@ -102,18 +150,18 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 ```
 
-### Acknowledgements
-This repository is built on top of several open source projects. 
+### Lời cảm ơn
+Kho lưu trữ này được xây dựng dựa trên nhiều dự án mã nguồn mở.
 - [ASVspoof 2021 baseline repo](https://github.com/asvspoof-challenge/2021/tree/main/LA/Baseline-RawNet2)
 - [min t-DCF implementation](https://www.asvspoof.org/resources/tDCF_python_v2.zip)
 
-The repository for baseline RawGAT-ST model will be open
--  https://github.com/eurecom-asp/RawGAT-ST-antispoofing
+Repository cho mô hình baseline RawGAT-ST sẽ được mở ra
+- https://github.com/eurecom-asp/RawGAT-ST-antispoofing
 
-The dataset we use is ASVspoof 2019 [4]
+Bộ dữ liệu được sử dụng là ASVspoof 2019 [4]
 - https://www.asvspoof.org/index2019.html
 
-### References
+### Tài liệu tham khảo
 [1] AASIST: Audio Anti-Spoofing using Integrated Spectro-Temporal Graph Attention Networks
 ```bibtex
 @INPROCEEDINGS{Jung2021AASIST,
