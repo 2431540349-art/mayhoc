@@ -1,0 +1,41 @@
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.cache/
+.pytest_cache/
+
+# IDE
+.vscode/
+.idea/
+
+# Training datasets
+dataset_vn/
+data/
+datasets/
+*.zip
+
+# Audio generated during training
+*.wav
+*.flac
+*.mp3
+
+# Temporary files
+*.log
+project_inspection.txt
+
+# Secrets
+.env
+.env.*
+!.env.example
+
+# Model checkpoints
+*.pt
+*.pth
+
+# Allow selected trained checkpoints
+!checkpoints/
+!checkpoints/aasist_vn_best.pt
+!checkpoints/aasist_vn_finetuned_best.pt
