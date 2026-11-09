@@ -1,293 +1,985 @@
-"""Run from the existing AASIST project: python -m streamlit run app.py."""
-import hashlib
+
 import json
-from datetime import datetime, timezone
+import sqlite3
+import hashlib
+from datetime import datetime
 from pathlib import Path
 from time import perf_counter
 
-import matplotlib.pyplot as plt
 import numpy as np
+import pandas as pd
+import torch
 import streamlit as st
+import matplotlib.pyplot as plt
 
+from models.AASIST import Model
 from aasist_web_core import (
-    SAMPLE_RATE, WINDOW_SECONDS, default_checkpoint, load_aasist,
-    predict, prepare_window, read_audio, resolve_path,
+    read_audio,
+    prepare_window,
+    SAMPLE_RATE,
+    WINDOW_SECONDS,
+)
+
+# ============================================================
+# 1. CẤU HÌNH
+# ============================================================
+
+st.set_page_config(
+    page_title="AASIST Studio",
+    page_icon="🎙️",
+    layout="wide",
+    initial_sidebar_state="expanded",
 )
 
 ROOT = Path(__file__).resolve().parent
+CHECKPOINT_DIR = ROOT / "checkpoints"
 CONFIG_PATH = ROOT / "config" / "AASIST.conf"
+DB_PATH = ROOT / "analysis_history.sqlite3"
+
+MODEL_OPTIONS = {
+    "Stage 3 — Fine-tuning tiếng Việt": {
+        "path": CHECKPOINT_DIR / "stage3_finetuning_best.pt",
+        "threshold": 0.3241255283355713,
+        "description": "Mô hình mới nhất, mặc định",
+    },
+    "Stage 2 — Thích nghi tiếng Việt": {
+        "path": CHECKPOINT_DIR / "stage2_adaptation_best.pt",
+        "threshold": 0.28905153274536133,
+        "description": "Mô hình sau giai đoạn thích nghi",
+    },
+    "Stage 1 — English": {
+        "path": CHECKPOINT_DIR / "aasist_vn_best.pt",
+        "threshold": 0.14392827451229095,
+        "description": "Đối chứng trước khi thích nghi tiếng Việt",
+    },
+    "AASIST gốc — Pretrained": {
+        "path": ROOT / "models" / "weights" / "AASIST.pth",
+        "threshold": None,
+        "description": "Trọng số gốc của project",
+    },
+}
+
+# ============================================================
+# 2. CSS GIAO DIỆN
+# ============================================================
+
+st.markdown("""
+<style>
+.stApp {
+    background: #f5f7fc;
+}
+.block-container {
+    max-width: 1400px;
+    padding-top: 1.5rem;
+}
+[data-testid="stSidebar"] {
+    background: #10294b;
+}
+[data-testid="stSidebar"] * {
+    color: #f0f5ff;
+}
+[data-testid="stSidebar"] input {
+    color: #172c49;
+}
+.hero {
+    background: linear-gradient(115deg, #10294b, #2462a5);
+    border-radius: 22px;
+    padding: 30px 35px;
+    color: white;
+    margin-bottom: 22px;
+}
+.hero h1 {
+    color: white;
+    margin: 0 0 10px;
+    font-size: 2.1rem;
+}
+.hero p {
+    color: #c8dbf4;
+    margin: 0;
+}
+.small-title {
+    font-size: 12px;
+    letter-spacing: 1.5px;
+    font-weight: 700;
+    color: #4779b7;
+}
+.result-real {
+    background: #e7f6ed;
+    color: #12643b;
+    border: 1px solid #bce5c9;
+    border-radius: 16px;
+    padding: 22px;
+}
+.result-fake {
+    background: #fff0ed;
+    color: #a52c25;
+    border: 1px solid #f4c3bb;
+    border-radius: 16px;
+    padding: 22px;
+}
+.result-real h2, .result-fake h2 {
+    margin: 0;
+}
+[data-testid="stMetric"] {
+    background: #edf3fb;
+    border: 1px solid #dfe8f5;
+    padding: 14px;
+    border-radius: 13px;
+}
+.stButton > button[kind="primary"] {
+    background: #2563eb;
+    border-radius: 12px;
+    min-height: 45px;
+}
+</style>
+""", unsafe_allow_html=True)
 
 
-@st.cache_resource(max_entries=2)
-def cached_model(config_text, checkpoint_path, version):
-    # version=(mtime_ns, size) invalidates cache when a trained file is replaced.
-    return load_aasist(config_text, checkpoint_path)
+# ============================================================
+# 3. LƯU LỊCH SỬ VĨNH VIỄN BẰNG SQLITE
+# ============================================================
+
+def init_db():
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS analysis_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                created_at TEXT NOT NULL,
+                filename TEXT NOT NULL,
+                file_hash TEXT NOT NULL,
+                model_name TEXT NOT NULL,
+                checkpoint TEXT NOT NULL,
+                label TEXT NOT NULL,
+                bonafide_score REAL NOT NULL,
+                spoof_score REAL NOT NULL,
+                threshold REAL,
+                segment_start REAL NOT NULL,
+                inference_time REAL NOT NULL,
+                result_json TEXT NOT NULL
+            )
+        """)
 
 
-@st.cache_data(max_entries=4, ttl=600, show_spinner=False)
-def decoded_audio(payload):
-    return read_audio(payload)
+def save_history(result):
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute("""
+            INSERT INTO analysis_history (
+                created_at, filename, file_hash,
+                model_name, checkpoint, label,
+                bonafide_score, spoof_score,
+                threshold, segment_start,
+                inference_time, result_json
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            result["created_at"],
+            result["filename"],
+            result["file_hash"],
+            result["model_name"],
+            result["checkpoint"],
+            result["label"],
+            result["bonafide"],
+            result["spoof"],
+            result["threshold"],
+            result["segment_start"],
+            result["inference_time"],
+            json.dumps(result, ensure_ascii=False),
+        ))
 
 
-def audio_charts(audio):
-    fig, axes = plt.subplots(2, 1, figsize=(10, 4.5), constrained_layout=True)
-    step = max(1, len(audio) // 24000)
-    axes[0].plot(np.arange(0, len(audio), step) / SAMPLE_RATE, audio[::step],
-                 color="#2563eb", linewidth=0.6)
-    axes[0].set(title="Waveform — toàn bộ bản ghi", xlabel="Thời gian (s)", ylabel="Biên độ")
-    axes[0].grid(alpha=0.15)
-    nfft = min(512, len(audio))
-    if nfft >= 2:
-        axes[1].specgram(audio, NFFT=nfft, Fs=SAMPLE_RATE,
-                         noverlap=nfft // 2, cmap="magma")
-    axes[1].set(title="Spectrogram — toàn bộ bản ghi", xlabel="Thời gian (s)", ylabel="Tần số (Hz)")
+def get_history():
+    with sqlite3.connect(DB_PATH) as conn:
+        return pd.read_sql_query("""
+            SELECT
+                id,
+                created_at,
+                filename,
+                model_name,
+                label,
+                bonafide_score,
+                spoof_score,
+                inference_time
+            FROM analysis_history
+            ORDER BY id DESC
+        """, conn)
+
+
+def clear_history():
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute("DELETE FROM analysis_history")
+
+
+init_db()
+
+
+# ============================================================
+# 4. LOAD CHECKPOINT
+# ============================================================
+
+def get_model_config():
+    if not CONFIG_PATH.exists():
+        raise FileNotFoundError(
+            f"Không tìm thấy config: {CONFIG_PATH}"
+        )
+
+    with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+        config = json.load(f)
+
+    return config["model_config"]
+
+
+def safe_load(path):
+    # Chỉ sử dụng checkpoint từ nguồn tin cậy.
+    try:
+        return torch.load(
+            path,
+            map_location="cpu",
+            weights_only=True,
+        )
+    except Exception:
+        return torch.load(
+            path,
+            map_location="cpu",
+            weights_only=False,
+        )
+
+
+def extract_weights(checkpoint):
+    if not isinstance(checkpoint, dict):
+        raise ValueError("Checkpoint không phải dictionary.")
+
+    for key in ("model", "model_state_dict", "state_dict"):
+        if isinstance(checkpoint.get(key), dict):
+            return checkpoint[key]
+
+    # Một số checkpoint gốc lưu trực tiếp state_dict.
+    if checkpoint and all(
+        isinstance(key, str) for key in checkpoint
+    ):
+        return checkpoint
+
+    raise ValueError("Không tìm thấy trọng số mô hình.")
+
+
+@st.cache_resource(show_spinner="Đang tải AASIST...")
+def load_model(path_string, version):
+    path = Path(path_string)
+
+    if not path.exists():
+        raise FileNotFoundError(
+            f"Không tìm thấy checkpoint: {path}"
+        )
+
+    checkpoint = safe_load(path)
+
+    if isinstance(checkpoint, dict):
+        config = checkpoint.get("model_config")
+    else:
+        config = None
+
+    if config is None:
+        config = get_model_config()
+
+    model = Model(config)
+
+    weights = extract_weights(checkpoint)
+
+    weights = {
+        key.removeprefix("module."): value
+        for key, value in weights.items()
+    }
+
+    model.load_state_dict(weights, strict=True)
+
+    device = torch.device(
+        "cuda" if torch.cuda.is_available() else "cpu"
+    )
+
+    model = model.to(device)
+    model.eval()
+
+    return model, device, checkpoint
+
+
+def checkpoint_version(path):
+    stat = path.stat()
+    return (stat.st_mtime_ns, stat.st_size)
+
+
+# ============================================================
+# 5. SUY LUẬN
+# ============================================================
+
+def predict_audio(model, device, window, threshold):
+    tensor = torch.from_numpy(
+        np.ascontiguousarray(window, dtype=np.float32)
+    ).unsqueeze(0).to(device)
+
+    with torch.inference_mode():
+        output = model(tensor)
+
+        if isinstance(output, (tuple, list)):
+            logits = output[1]
+        else:
+            logits = output
+
+        if logits.shape != (1, 2):
+            raise ValueError(
+                f"Logits không hợp lệ: {logits.shape}"
+            )
+
+        probs = torch.softmax(logits, dim=1)[0]
+
+        spoof = float(probs[0].item())
+        bonafide = float(probs[1].item())
+
+    if threshold is None:
+        # Checkpoint gốc chưa có ngưỡng Dev đã xác minh.
+        label = "CHƯA HIỆU CHỈNH NGƯỠNG"
+    else:
+        label = (
+            "BONAFIDE"
+            if bonafide >= threshold
+            else "SPOOF"
+        )
+
+    return {
+        "label": label,
+        "bonafide": bonafide,
+        "spoof": spoof,
+        "threshold": threshold,
+    }
+
+
+def run_model(model_name, window):
+    info = MODEL_OPTIONS[model_name]
+    path = info["path"]
+
+    model, device, checkpoint = load_model(
+        str(path),
+        checkpoint_version(path),
+    )
+
+    start_time = perf_counter()
+
+    result = predict_audio(
+        model,
+        device,
+        window,
+        info["threshold"],
+    )
+
+    result["inference_time"] = (
+        perf_counter() - start_time
+    )
+    result["device"] = str(device)
+    result["checkpoint"] = path.name
+    result["model_name"] = model_name
+
+    if isinstance(checkpoint, dict):
+        result["epoch"] = checkpoint.get("epoch")
+    else:
+        result["epoch"] = None
+
+    return result
+
+
+# ============================================================
+# 6. BIỂU ĐỒ ÂM THANH
+# ============================================================
+
+def show_audio_plots(audio):
+    fig, axes = plt.subplots(
+        2, 1,
+        figsize=(10, 5),
+        constrained_layout=True,
+    )
+
+    step = max(1, len(audio) // 20000)
+
+    times = (
+        np.arange(0, len(audio), step) / SAMPLE_RATE
+    )
+
+    axes[0].plot(
+        times,
+        audio[::step],
+        linewidth=0.7,
+        color="#2563eb",
+    )
+
+    axes[0].set_title("Waveform")
+    axes[0].set_xlabel("Thời gian (giây)")
+    axes[0].set_ylabel("Biên độ")
+    axes[0].grid(alpha=0.2)
+
+    axes[1].specgram(
+        audio,
+        NFFT=512,
+        Fs=SAMPLE_RATE,
+        noverlap=256,
+        cmap="magma",
+    )
+
+    axes[1].set_title("Spectrogram")
+    axes[1].set_xlabel("Thời gian (giây)")
+    axes[1].set_ylabel("Tần số (Hz)")
+
     st.pyplot(fig)
     plt.close(fig)
 
 
-def main():
-    st.set_page_config(page_title="AASIST • Voice Detector", page_icon="🎙️", layout="wide")
-    st.markdown("""<style>
-    :root {--ink:#142d4e;--muted:#64748b;--blue:#2563eb;--line:#e3eaf4}
-    .stApp {background:#f3f6fc;color:var(--ink)}
-    .block-container {max-width:1360px;padding-top:2rem;padding-bottom:3rem}
-    [data-testid="stHeader"] {background:transparent}
-    [data-testid="stSidebar"] {background:#112b4d}
-    [data-testid="stSidebar"] h2,[data-testid="stSidebar"] h3,
-    [data-testid="stSidebar"] p,[data-testid="stSidebar"] label,
-    [data-testid="stSidebar"] [data-testid="stCaptionContainer"] {color:#e2ebf8}
-    [data-testid="stSidebar"] [data-testid="stAlert"] p {color:#142d4e}
-    [data-testid="stSidebar"] [data-baseweb="select"] {color:#142d4e}
-    h1,h2,h3 {color:var(--ink);letter-spacing:-.035em}
-    h3 {font-size:1.15rem!important;font-weight:750!important}
-    .st-key-audio_panel,.st-key-result_panel {border:1px solid var(--line)!important;
-      background:white;border-radius:20px!important;padding:1.5rem!important;
-      box-shadow:0 5px 22px #17335b05}
-    [data-testid="stMetric"] {background:#f3f7fd;padding:14px;border:1px solid #e7edf6;border-radius:12px}
-    [data-testid="stMetricLabel"] {font-size:.78rem;color:var(--muted)}
-    [data-testid="stMetricValue"] {font-size:1.45rem;font-weight:750}
-    [data-testid="stFileUploader"] {background:#f7faff;border-radius:14px;padding:.25rem}
-    [data-testid="stBaseButton-primary"] {background:#2563eb;border:0;border-radius:12px;
-      min-height:48px;box-shadow:0 5px 14px #2563eb25}
-    [data-testid="stBaseButton-secondary"] {border-radius:10px;border-color:#dce5f2}
-    [data-testid="stAudio"] {margin:12px 0}
-    .brand-line {display:flex;align-items:center;justify-content:space-between;margin-bottom:20px;
-      color:#61748f;font-size:11px;font-weight:750;letter-spacing:2px;gap:10px;flex-wrap:wrap}
-    .brand {color:#15345b;font-size:14px;letter-spacing:1px}
-    .brand b {display:inline-block;background:#2563eb;color:white;border-radius:9px;
-      padding:7px 10px;margin-right:9px;letter-spacing:0}
-    .hero {position:relative;overflow:hidden;border-radius:24px;background:linear-gradient(120deg,#10294b,#19447a);
-      padding:36px 40px;color:white;display:flex;justify-content:space-between;align-items:center;gap:24px}
-    .hero h1 {font-size:clamp(28px,3.2vw,42px);line-height:1.16!important;color:white;
-      margin:10px 0 14px;padding:0!important;font-weight:800;letter-spacing:-1.3px}
-    .hero p {color:#b9cce7;margin:0;max-width:560px;font-size:14px;line-height:1.7}
-    .eyebrow {font-size:10px;letter-spacing:2.4px;color:#95bfff;font-weight:750}
-    .hero-art {min-width:220px;border:1px solid #ffffff20;border-radius:18px;padding:26px;
-      background:#ffffff08;display:flex;flex-direction:column;align-items:center}
-    .hero-wave {height:64px;display:flex;align-items:center;gap:5px}
-    .hero-wave i {display:block;width:5px;border-radius:8px;background:linear-gradient(#6bd9e9,#81a8ff)}
-    .hero-art small {font-size:9px;letter-spacing:2px;color:#abc7eb;margin-top:14px}
-    .steps {display:grid;grid-template-columns:repeat(5,1fr);gap:10px;margin:20px 0 24px}
-    .step {padding:13px;background:#ffffff;border:1px solid #e1e9f4;border-radius:12px;
-      font-size:12px;color:#586b85;display:flex;align-items:center;gap:9px}
-    .step b {background:#edf3ff;color:#2563eb;border-radius:8px;font-size:11px;padding:5px 7px}
-    .empty-result {text-align:center;border:1px dashed #d7e2f0;border-radius:16px;
-      padding:35px 20px;background:#f9fbff;margin:14px 0}
-    .empty-result .orb {display:inline-grid;place-items:center;width:65px;height:65px;
-      border-radius:50%;background:#eaf1ff;color:#2563eb;font-size:27px;margin-bottom:16px}
-    .empty-result h4 {color:#193a65;font-size:17px;margin:0 0 8px}
-    .empty-result p {color:#73849b;font-size:13px;line-height:1.7;margin:0}
-    .section-note {font-size:12px;color:#71829a;margin-bottom:12px}
-    .footer-note {color:#7c8ca3;font-size:11px;text-align:center;margin-top:20px}
-    @media(max-width:700px){.hero{padding:26px}.hero-art{display:none}
-      .steps{grid-template-columns:repeat(2,1fr)}.brand-line{letter-spacing:1px}
-      .st-key-audio_panel,.st-key-result_panel{padding:1rem!important}}
-    </style>""", unsafe_allow_html=True)
-    st.markdown("""<div class="brand-line"><div class="brand"><b>◉</b>AASIST STUDIO</div>
-    <span>VOICE ANTI-SPOOFING · EN / VI</span></div>
-    <div class="hero"><div><div class="eyebrow">PHÂN TÍCH ÂM THANH BẰNG AI</div>
-    <h1>Kiểm tra giọng nói giả mạo.</h1>
-    <p>Tải bản ghi hoặc thu âm trực tiếp, nghe lại và phân tích với mô hình AASIST dành cho tiếng Anh hoặc tiếng Việt.</p></div>
-    <div class="hero-art" aria-hidden="true"><div class="hero-wave">
-    <i style="height:12px"></i><i style="height:25px"></i><i style="height:43px"></i>
-    <i style="height:29px"></i><i style="height:60px"></i><i style="height:46px"></i>
-    <i style="height:34px"></i><i style="height:64px"></i><i style="height:41px"></i>
-    <i style="height:53px"></i><i style="height:30px"></i><i style="height:45px"></i>
-    <i style="height:22px"></i><i style="height:13px"></i></div><small>AUDIO SIGNAL / AASIST</small></div></div>
-    <div class="steps"><div class="step"><b>01</b>Chuẩn bị âm thanh</div>
-    <div class="step"><b>02</b>Nghe lại bản ghi</div><div class="step"><b>03</b>Chọn mô hình</div>
-    <div class="step"><b>04</b>Phân tích tín hiệu</div><div class="step"><b>05</b>Xem kết quả</div></div>
-    """, unsafe_allow_html=True)
-    config_text = None
-    config = {}
-    config_error = None
-    try:
-        config_text = CONFIG_PATH.read_text(encoding="utf-8")
-        config = json.loads(config_text)
-        if not isinstance(config.get("model_config"), dict):
-            raise ValueError("Thiếu model_config trong cấu hình.")
-    except (OSError, ValueError, AttributeError) as error:
-        config_error = str(error)
-        config = {}
+# ============================================================
+# 7. HEADER
+# ============================================================
 
-    with st.sidebar:
-        st.markdown("### Không gian phân tích")
-        st.caption("Chọn mô hình phù hợp với bản ghi của bạn.")
-        st.divider()
-        language_label = st.selectbox("Ngôn ngữ đầu vào", ["Tiếng Việt", "Tiếng Anh"])
-        language = "vn" if language_label == "Tiếng Việt" else "en"
-        st.caption("Chọn ngôn ngữ để dùng checkpoint tương ứng; ứng dụng không tự nhận diện ngôn ngữ.")
-        if language == "vn":
-            vn_choice = st.selectbox(
-                "Phiên bản AASIST tiếng Việt",
-                ["Fine-tuned Epoch 2 (khuyến nghị)", "Epoch 6 (đối chứng)"],
-                help="Fine-tuned Epoch 2 kế thừa trọng số từ Epoch 6; không cần nạp hai mô hình cùng lúc."
-            )
-            default = ROOT / "checkpoints" / (
-                "aasist_vn_finetuned_best.pt"
-                if vn_choice.startswith("Fine-tuned") else "aasist_vn_best.pt"
+st.markdown("""
+<div class="hero">
+    <div style="font-size:12px;letter-spacing:2px;
+                color:#a5ccff;font-weight:bold">
+        AASIST STUDIO · VOICE ANTI-SPOOFING
+    </div>
+    <h1>🎙️ AI Voice Deepfake Detector</h1>
+    <p>
+        Phát hiện giọng nói thật và giọng nói giả bằng
+        mô hình AASIST. Hỗ trợ phân tích âm thanh,
+        so sánh checkpoint và theo dõi lịch sử.
+    </p>
+</div>
+""", unsafe_allow_html=True)
+
+
+# ============================================================
+# 8. SIDEBAR
+# ============================================================
+
+with st.sidebar:
+    st.title("🧠 AASIST Studio")
+    st.caption("Không gian nghiên cứu và phân tích")
+
+    st.divider()
+
+    st.subheader("Mô hình phân tích")
+
+    selected_model = st.selectbox(
+        "Chọn phiên bản",
+        list(MODEL_OPTIONS.keys()),
+        index=0,
+    )
+
+    model_info = MODEL_OPTIONS[selected_model]
+
+    st.caption(model_info["description"])
+
+    if model_info["path"].exists():
+        st.success("Checkpoint đã sẵn sàng")
+    else:
+        st.error("Chưa tìm thấy checkpoint")
+
+    with st.expander("Thông tin kỹ thuật"):
+        st.write("Checkpoint:")
+        st.code(str(model_info["path"]))
+
+        st.write("Sample rate: 16 kHz")
+        st.write("Input: 64.600 samples")
+        st.write("Nhãn: 0=SPOOF, 1=BONAFIDE")
+
+        if model_info["threshold"] is None:
+            st.warning(
+                "Mô hình gốc chưa có threshold "
+                "được hiệu chỉnh trên Dev."
             )
         else:
-            default = default_checkpoint(ROOT, config, language)
-        checkpoint_text = st.text_input(
-            "Đường dẫn checkpoint", value=str(default), key=f"path_{language}_{default.name}"
-        )
-        checkpoint = resolve_path(ROOT, checkpoint_text)
-        ready = config_error is None and checkpoint.is_file()
-        if config_error:
-            st.warning("Chưa đọc được config/AASIST.conf. Cần chạy trong project AASIST hiện tại.")
-        elif not checkpoint.is_file():
-            st.warning("Không tìm thấy checkpoint tiếng Việt đã chọn trong thư mục checkpoints."
-                       if language == "vn" else "Chưa tìm thấy checkpoint tiếng Anh.")
-        else:
-            st.success(f"Đã tìm thấy file: {checkpoint.name}")
-        profile_label = st.selectbox("Tiền xử lý theo lúc train",
-                                    ["VN: Kaggle Eval (repeat padding)", "EN: repeat padding"],
-                                    index=0 if language == "vn" else 1, key=f"profile_{language}")
-        profile = "vn" if profile_label.startswith("VN") else "en"
-        st.caption("Tiền xử lý: mono, resample 16 kHz, repeat padding, cắt giữa nếu dài hơn 64.600 mẫu.")
-        with st.expander("Thông tin kỹ thuật"):
-            st.write("Mono · 16.000 Hz · 64.600 mẫu/đoạn")
-            st.write("Nhãn 0: SPOOF · Nhãn 1: BONAFIDE")
-            st.write("Sử dụng logits gốc, không cộng điểm bù.")
-            if config_error:
-                st.code(config_error)
+            st.write(
+                "Threshold Bonafide:",
+                round(model_info["threshold"], 6),
+            )
 
-    left, right = st.columns([1.15, 1], gap="large")
-    with left, st.container(border=False, key="audio_panel"):
-        st.subheader("01 / Âm thanh đầu vào")
-        st.markdown('<div class="section-note">Chọn một nguồn âm thanh để bắt đầu phiên phân tích.</div>', unsafe_allow_html=True)
-        source = st.radio("Nguồn âm thanh", ["Tải file", "Microphone"], horizontal=True)
-        if source == "Tải file":
-            selected = st.file_uploader("Chọn WAV hoặc FLAC · tối đa 25 MB / 120 giây", type=["wav", "flac"])
-        else:
-            selected = st.audio_input("Bấm thu âm, nói rồi bấm dừng", sample_rate=SAMPLE_RATE)
-            st.caption("Cho phép trình duyệt truy cập micro. Dùng localhost hoặc HTTPS. Phân tích sau khi dừng thu.")
-        payload = selected.getvalue() if selected is not None else None
-        name = (getattr(selected, "name", "recording.wav") if source == "Tải file" else "microphone.wav")
-        audio = None
-        metadata = None
-        start = 0.0
-        crop_mode = st.radio("Cách chọn đoạn phân tích", ["Kaggle Eval (cắt giữa)", "Chọn đoạn thủ công"], horizontal=True)
-        if payload is not None:
-            try:
-                audio, metadata = decoded_audio(payload)
-                st.audio(audio, sample_rate=SAMPLE_RATE)
-                a, b, c = st.columns(3)
-                a.metric("Thời lượng", f"{metadata['duration_seconds']:.2f} s")
-                b.metric("Tần số gốc", f"{metadata['original_sample_rate']:,} Hz")
-                c.metric("Số kênh gốc", metadata["channels"])
-                if float(np.max(np.abs(audio))) < 1e-6:
-                    st.warning("Bản ghi im lặng hoặc âm lượng quá nhỏ. Hãy chọn bản ghi khác.")
-                    audio = None
-                elif metadata["duration_seconds"] > WINDOW_SECONDS and crop_mode == "Chọn đoạn thủ công":
-                    start = st.slider("Bắt đầu đoạn phân tích (giây)", 0.0,
-                                      float(metadata["duration_seconds"] - WINDOW_SECONDS), 0.0,
-                                      key=hashlib.sha256(payload).hexdigest())
-                if audio is not None:
-                    if crop_mode == "Kaggle Eval (cắt giữa)" and len(audio) > 64600:
-                        start = (len(audio) - 64600) // 2 / SAMPLE_RATE
-                    end = min(start + WINDOW_SECONDS, metadata["duration_seconds"])
-                    st.caption(f"Kết quả chỉ áp dụng đoạn {start:.2f}–{end:.2f} giây được chọn.")
-                    with st.expander("Xem waveform & spectrogram"):
-                        audio_charts(audio)
-            except Exception as error:
-                st.error(f"Không đọc được âm thanh: {error}")
-                audio = None
-        else:
-            st.info("Chọn file hoặc thu âm để bắt đầu. Có thể nghe lại và xem biểu đồ khi chưa có model.")
+    st.divider()
 
-    # Bind the result to the precise input, language, checkpoint version and segment.
-    stamp = None
-    if checkpoint.is_file():
-        stat = checkpoint.stat()
-        stamp = (stat.st_mtime_ns, stat.st_size)
-    signature = (hashlib.sha256(payload).hexdigest() if payload else None,
-                 language, str(checkpoint), stamp, profile, crop_mode, start, config_text)
-    with right, st.container(border=False, key="result_panel"):
-        st.subheader("02 / Kết quả phân tích")
-        st.markdown('<div class="section-note">BONAFIDE · Giọng thật &nbsp; / &nbsp; SPOOF · Giả mạo</div>', unsafe_allow_html=True)
-        clicked = st.button("Phân tích âm thanh", type="primary",
-                            disabled=audio is None or not ready, width="stretch")
-        if clicked:
-            # A failed rerun must never keep a previous successful result visible.
-            st.session_state.pop("analysis", None)
-            try:
-                with st.spinner("Đang nạp AASIST và phân tích…"):
-                    model, device, model_info = cached_model(config_text, str(checkpoint), stamp)
-                    window = prepare_window(audio, None if crop_mode == "Kaggle Eval (cắt giữa)" else start, profile)
-                    began = perf_counter()
-                    probabilities = predict(model, device, window, threshold=model_info["threshold"])
-                    elapsed = perf_counter() - began
-                label = probabilities["label"]
-                record = {"time_utc": datetime.now(timezone.utc).isoformat(), "file": name,
-                          "language": language_label, **probabilities,
-                           "epoch": model_info["epoch"], "threshold_source": model_info["threshold_source"],
-                          "crop_mode": crop_mode, "segment_start_seconds": start,
-                          "segment_end_seconds": min(start + WINDOW_SECONDS, metadata["duration_seconds"]),
-                          "checkpoint": checkpoint.name, "checkpoint_mtime_ns": stamp[0],
-                          "audio_sha256": signature[0], "profile": profile,
-                          "device": str(device), "inference_seconds": elapsed,
-                          "confidence_type": "uncalibrated_softmax", **metadata}
-                st.session_state["analysis"] = {"signature": signature, "record": record}
-                st.session_state["history"] = ([record] + st.session_state.get("history", []))[:20]
-            except Exception as error:
-                st.error(f"Không thể phân tích: {error}")
-                st.info("Kiểm tra checkpoint đúng kiến trúc AASIST và thư mục models/AASIST.py; "
-                        "chỉ dùng trọng số từ nguồn tin cậy.")
-        result = st.session_state.get("analysis")
-        if result and result["signature"] == signature:
-            record = result["record"]
-            if record["label"] == "BONAFIDE":
-                st.success("BONAFIDE · Mô hình dự đoán giọng thật")
+    st.info(
+        "AASIST phân tích tín hiệu âm thanh, "
+        "không cần nhận dạng nội dung hoặc "
+        "tự xác định ngôn ngữ."
+    )
+
+
+# ============================================================
+# 9. TABS
+# ============================================================
+
+tab_analyze, tab_compare, tab_history = st.tabs([
+    "🎙️ Phân tích âm thanh",
+    "📊 So sánh mô hình",
+    "🕘 Lịch sử phân tích",
+])
+
+
+# ============================================================
+# 10. INPUT DÙNG CHUNG
+# ============================================================
+
+with tab_analyze:
+    col_left, col_right = st.columns(
+        [1.1, 1],
+        gap="large",
+    )
+
+    with col_left:
+        with st.container(border=True):
+            st.markdown(
+                '<div class="small-title">'
+                'BƯỚC 01 · AUDIO INPUT</div>',
+                unsafe_allow_html=True,
+            )
+
+            st.subheader("Âm thanh đầu vào")
+
+            source = st.radio(
+                "Nguồn âm thanh",
+                ["Tải file", "Thu âm"],
+                horizontal=True,
+            )
+
+            if source == "Tải file":
+                uploaded = st.file_uploader(
+                    "Chọn file WAV hoặc FLAC",
+                    type=["wav", "flac"],
+                )
             else:
-                st.error("SPOOF · Mô hình dự đoán giọng giả mạo")
-            st.metric("Điểm softmax cao nhất (chưa hiệu chuẩn)", f"{max(record['spoof'], record['bonafide']):.2%}")
-            st.caption(f"Score (logit thật − giả): {record['score']:.4f} · Ngưỡng: {record['threshold']:.4f} · Epoch: {record['epoch'] or 'model gốc'}")
-            for title, key in [("BONAFIDE — giọng thật", "bonafide"), ("SPOOF — giả mạo", "spoof")]:
-                st.write(f"{title}: **{record[key]:.2%}**")
-                st.progress(min(1.0, max(0.0, record[key])))
-            st.caption(f"{record['checkpoint']} · {record['device']} · suy luận {record['inference_seconds']:.3f} s")
-            st.caption("Điểm softmax chưa được hiệu chuẩn; không phải xác suất chắc chắn bản ghi thật/giả.")
-            st.download_button("Tải kết quả JSON", json.dumps(record, ensure_ascii=False, indent=2),
-                               file_name="aasist_result.json", mime="application/json")
-        else:
-            st.markdown("""<div class="empty-result"><div class="orb">◎</div>
-            <h4>Sẵn sàng kiểm tra bản ghi</h4><p>Chuẩn bị âm thanh và chọn checkpoint.<br>
-            Bấm Phân tích để xem dự đoán cùng điểm tin cậy của mô hình.</p></div>""", unsafe_allow_html=True)
-    st.markdown('<div class="footer-note">AASIST STUDIO · Phân tích theo đoạn · Mono 16 kHz · Trọng số Anh / Việt riêng biệt</div>', unsafe_allow_html=True)
-    with st.expander("Lịch sử phân tích trong phiên (tối đa 20 lượt)"):
-        history = st.session_state.get("history", [])
-        if history:
-            st.dataframe([{k: r[k] for k in ("file", "language", "label", "spoof", "bonafide", "checkpoint")}
-                          for r in history], width="stretch")
-            if st.button("Xóa lịch sử"):
-                st.session_state.pop("history", None)
-                st.session_state.pop("analysis", None)
+                uploaded = st.audio_input(
+                    "Ghi âm bằng micro",
+                    sample_rate=SAMPLE_RATE,
+                )
+
+            audio = None
+            metadata = None
+            window = None
+            payload = None
+            segment_start = 0.0
+
+            if uploaded is not None:
+                payload = uploaded.getvalue()
+
+                try:
+                    audio, metadata = read_audio(payload)
+
+                    st.audio(
+                        audio,
+                        sample_rate=SAMPLE_RATE,
+                    )
+
+                    st.caption(
+                        f"Thời lượng: "
+                        f"{metadata['duration_seconds']:.2f}s"
+                        f" · Sample rate: "
+                        f"{metadata['original_sample_rate']} Hz"
+                    )
+
+                    if np.max(np.abs(audio)) < 1e-6:
+                        st.warning(
+                            "Âm thanh gần như im lặng."
+                        )
+                        audio = None
+
+                    if audio is not None:
+                        st.markdown("#### Chọn đoạn phân tích")
+
+                        mode = st.radio(
+                            "Chế độ",
+                            [
+                                "Tự động — Cắt giữa",
+                                "Thủ công — Chọn thời điểm",
+                            ],
+                            horizontal=True,
+                        )
+
+                        max_start = max(
+                            0.0,
+                            len(audio) / SAMPLE_RATE
+                            - WINDOW_SECONDS,
+                        )
+
+                        if (
+                            mode.startswith("Thủ công")
+                            and max_start > 0
+                        ):
+                            segment_start = st.slider(
+                                "Bắt đầu từ (giây)",
+                                min_value=0.0,
+                                max_value=float(max_start),
+                                value=0.0,
+                            )
+
+                            window = prepare_window(
+                                audio,
+                                start_seconds=segment_start,
+                                profile="vn",
+                            )
+
+                        else:
+                            segment_start = max_start / 2
+
+                            window = prepare_window(
+                                audio,
+                                start_seconds=None,
+                                profile="vn",
+                            )
+
+                        segment_end = min(
+                            segment_start + WINDOW_SECONDS,
+                            len(audio) / SAMPLE_RATE,
+                        )
+
+                        st.caption(
+                            f"Đang chọn đoạn "
+                            f"{segment_start:.2f}–"
+                            f"{segment_end:.2f} giây."
+                        )
+
+                        with st.expander(
+                            "〰️ Waveform & Spectrogram"
+                        ):
+                            show_audio_plots(audio)
+
+                except Exception as exc:
+                    st.error(
+                        f"Lỗi đọc audio: "
+                        f"{type(exc).__name__}: {exc}"
+                    )
+                    audio = None
+                    window = None
+
+            else:
+                st.info(
+                    "Tải file hoặc ghi âm "
+                    "để bắt đầu phân tích."
+                )
+
+    # ========================================================
+    # 11. KẾT QUẢ
+    # ========================================================
+
+    with col_right:
+        with st.container(border=True):
+            st.markdown(
+                '<div class="small-title">'
+                'BƯỚC 02 · AI INFERENCE</div>',
+                unsafe_allow_html=True,
+            )
+
+            st.subheader("Kết quả nhận diện")
+
+            run = st.button(
+                "🔎 Phân tích âm thanh",
+                type="primary",
+                use_container_width=True,
+                disabled=(
+                    window is None
+                    or not model_info["path"].exists()
+                ),
+            )
+
+            signature = None
+
+            if payload is not None:
+                signature = (
+                    hashlib.sha256(payload).hexdigest(),
+                    selected_model,
+                    round(segment_start, 4),
+                )
+
+            if run:
+                try:
+                    with st.spinner(
+                        "AASIST đang phân tích..."
+                    ):
+                        result = run_model(
+                            selected_model,
+                            window,
+                        )
+
+                    result.update({
+                        "created_at": (
+                            datetime.now().isoformat(
+                                timespec="seconds"
+                            )
+                        ),
+                        "filename": uploaded.name,
+                        "file_hash": signature[0],
+                        "segment_start": segment_start,
+                    })
+
+                    st.session_state["last_result"] = {
+                        "signature": signature,
+                        "data": result,
+                    }
+
+                    save_history(result)
+
+                except Exception as exc:
+                    st.error(
+                        f"Lỗi suy luận: "
+                        f"{type(exc).__name__}: {exc}"
+                    )
+
+            saved = st.session_state.get(
+                "last_result"
+            )
+
+            if (
+                saved is not None
+                and saved["signature"] == signature
+            ):
+                result = saved["data"]
+
+                if result["label"] == "BONAFIDE":
+                    st.markdown("""
+                    <div class="result-real">
+                        <h2>✓ BONAFIDE</h2>
+                        <p>Giọng thật — dự đoán của AI</p>
+                    </div>
+                    """, unsafe_allow_html=True)
+
+                elif result["label"] == "SPOOF":
+                    st.markdown("""
+                    <div class="result-fake">
+                        <h2>⚠ SPOOF</h2>
+                        <p>Giọng giả — dự đoán của AI</p>
+                    </div>
+                    """, unsafe_allow_html=True)
+
+                else:
+                    st.warning(
+                        "Mô hình gốc chưa có ngưỡng "
+                        "phân loại được hiệu chỉnh. "
+                        "Chỉ hiển thị điểm hai lớp."
+                    )
+
+                a, b, c = st.columns(3)
+
+                a.metric(
+                    "Giọng thật",
+                    f"{result['bonafide']:.1%}",
+                )
+                b.metric(
+                    "Giọng giả",
+                    f"{result['spoof']:.1%}",
+                )
+                c.metric(
+                    "Suy luận",
+                    f"{result['inference_time']:.2f}s",
+                )
+
+                st.write("**Điểm BONAFIDE**")
+                st.progress(result["bonafide"])
+
+                st.write("**Điểm SPOOF**")
+                st.progress(result["spoof"])
+
+                st.caption(
+                    "Điểm softmax chưa được hiệu chuẩn, "
+                    "không phải xác suất chắc chắn "
+                    "giọng thật hoặc giả."
+                )
+
+                with st.expander(
+                    "🔧 Chi tiết kỹ thuật"
+                ):
+                    st.write(
+                        "Checkpoint:",
+                        result["checkpoint"],
+                    )
+                    st.write(
+                        "Epoch:",
+                        result["epoch"],
+                    )
+                    st.write(
+                        "Thiết bị:",
+                        result["device"],
+                    )
+                    st.write(
+                        "Threshold:",
+                        result["threshold"],
+                    )
+
+                st.download_button(
+                    "📥 Xuất kết quả JSON",
+                    data=json.dumps(
+                        result,
+                        ensure_ascii=False,
+                        indent=2,
+                    ),
+                    file_name="aasist_result.json",
+                    mime="application/json",
+                )
+
+            else:
+                st.info(
+                    "Kết quả sẽ hiển thị sau "
+                    "khi nhấn Phân tích âm thanh."
+                )
+
+
+# ============================================================
+# 12. SO SÁNH MÔ HÌNH
+# ============================================================
+
+with tab_compare:
+    st.subheader("📊 So sánh các checkpoint AASIST")
+
+    st.write(
+        "Sử dụng cùng một đoạn âm thanh "
+        "để kiểm tra sự khác biệt giữa "
+        "các giai đoạn huấn luyện."
+    )
+
+    st.info(
+        "AASIST gốc được giữ lại để đối chứng. "
+        "Nếu chưa có ngưỡng Dev tương ứng, "
+        "hệ thống chỉ hiển thị điểm hai lớp."
+    )
+
+    compare_button = st.button(
+        "▶️ Chạy so sánh mô hình",
+        disabled=window is None,
+        use_container_width=True,
+    )
+
+    if compare_button:
+        rows = []
+
+        with st.spinner(
+            "Đang chạy các checkpoint..."
+        ):
+            for name, info in MODEL_OPTIONS.items():
+                if not info["path"].exists():
+                    rows.append({
+                        "Mô hình": name,
+                        "BONAFIDE": None,
+                        "SPOOF": None,
+                        "Dự đoán": "Thiếu checkpoint",
+                    })
+                    continue
+
+                try:
+                    output = run_model(name, window)
+
+                    rows.append({
+                        "Mô hình": name,
+                        "BONAFIDE": round(
+                            output["bonafide"] * 100, 2
+                        ),
+                        "SPOOF": round(
+                            output["spoof"] * 100, 2
+                        ),
+                        "Dự đoán": output["label"],
+                    })
+
+                except Exception as exc:
+                    rows.append({
+                        "Mô hình": name,
+                        "BONAFIDE": None,
+                        "SPOOF": None,
+                        "Dự đoán": (
+                            f"Lỗi: {type(exc).__name__}: {exc}"
+                        ),
+                    })
+
+        st.session_state["comparison"] = {
+            "signature": (
+                hashlib.sha256(payload).hexdigest(),
+                round(segment_start, 4),
+            ),
+            "rows": rows,
+        }
+
+    comparison = st.session_state.get("comparison")
+
+    if comparison is not None and payload is not None:
+        compare_signature = (
+            hashlib.sha256(payload).hexdigest(),
+            round(segment_start, 4),
+        )
+
+        if comparison["signature"] == compare_signature:
+            df_compare = pd.DataFrame(
+                comparison["rows"]
+            )
+
+            st.dataframe(
+                df_compare,
+                use_container_width=True,
+                hide_index=True,
+            )
+
+            st.caption(
+                "Các ngưỡng Stage 1–3 được lấy "
+                "từ tập Dev tiếng Việt. "
+                "Điểm của mô hình gốc chỉ mang "
+                "tính tham khảo khi chưa hiệu chỉnh."
+            )
+
+
+# ============================================================
+# 13. LỊCH SỬ PHÂN TÍCH
+# ============================================================
+
+with tab_history:
+    st.subheader("🕘 Lịch sử phân tích")
+
+    st.caption(
+        "Lịch sử được lưu vào SQLite "
+        "và vẫn tồn tại sau khi đóng Streamlit."
+    )
+
+    history = get_history()
+
+    if history.empty:
+        st.info("Chưa có lượt phân tích nào.")
+
+    else:
+        st.metric(
+            "Tổng số lượt phân tích",
+            len(history),
+        )
+
+        st.dataframe(
+            history,
+            use_container_width=True,
+            hide_index=True,
+        )
+
+        st.download_button(
+            "📥 Xuất lịch sử CSV",
+            data=history.to_csv(index=False).encode(
+                "utf-8-sig"
+            ),
+            file_name="aasist_history.csv",
+            mime="text/csv",
+        )
+
+        with st.expander("Quản lý lịch sử"):
+            confirm = st.checkbox(
+                "Tôi xác nhận muốn xóa lịch sử"
+            )
+
+            if st.button(
+                "🗑️ Xóa toàn bộ lịch sử",
+                disabled=not confirm,
+            ):
+                clear_history()
                 st.rerun()
-        else:
-            st.caption("Chưa có lượt phân tích. Lịch sử không lưu âm thanh và mất khi phiên kết thúc.")
 
 
-if __name__ == "__main__":
-    main()
+# ============================================================
+# 14. FOOTER
+# ============================================================
+
+st.divider()
+
+st.caption(
+    "AASIST Studio · Voice Anti-Spoofing Research · "
+    "Kết quả thực nghiệm, chưa bảo đảm nhận diện "
+    "chính xác trên mọi nguồn deepfake."
+)
