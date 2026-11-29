@@ -14,6 +14,7 @@ import matplotlib.pyplot as plt
 
 from models.AASIST import Model
 from aasist_web_core import (
+    predict,
     read_audio,
     prepare_window,
     SAMPLE_RATE,
@@ -37,20 +38,26 @@ CONFIG_PATH = ROOT / "config" / "AASIST.conf"
 DB_PATH = ROOT / "analysis_history.sqlite3"
 
 MODEL_OPTIONS = {
+    "Stage 4 — Đa ngôn ngữ": {
+        "path": CHECKPOINT_DIR / "aasist_stage4_best.pt",
+        "threshold": None,
+        "description": "Mô hình đa ngôn ngữ, best epoch 2",
+        "stage4": True,
+    },
     "Stage 3 — Fine-tuning tiếng Việt": {
         "path": CHECKPOINT_DIR / "stage3_finetuning_best.pt",
         "threshold": 0.3241255283355713,
-        "description": "Mô hình mới nhất, mặc định",
+        "description": "Checkpoint tiếng Việt trước Stage 4",
     },
     "Stage 2 — Thích nghi tiếng Việt": {
         "path": CHECKPOINT_DIR / "stage2_adaptation_best.pt",
         "threshold": 0.28905153274536133,
         "description": "Mô hình sau giai đoạn thích nghi",
     },
-    "Stage 1 — English": {
+    "Checkpoint aasist_vn_best": {
         "path": CHECKPOINT_DIR / "aasist_vn_best.pt",
-        "threshold": 0.14392827451229095,
-        "description": "Đối chứng trước khi thích nghi tiếng Việt",
+        "threshold": None,
+        "description": "Cần xác minh phiên bản và ngưỡng trước khi phân loại",
     },
     "AASIST gốc — Pretrained": {
         "path": ROOT / "models" / "weights" / "AASIST.pth",
@@ -229,19 +236,7 @@ def get_model_config():
 
 
 def safe_load(path):
-    # Chỉ sử dụng checkpoint từ nguồn tin cậy.
-    try:
-        return torch.load(
-            path,
-            map_location="cpu",
-            weights_only=True,
-        )
-    except Exception:
-        return torch.load(
-            path,
-            map_location="cpu",
-            weights_only=False,
-        )
+    return torch.load(path, map_location="cpu", weights_only=True)
 
 
 def extract_weights(checkpoint):
@@ -310,48 +305,16 @@ def checkpoint_version(path):
 # 5. SUY LUẬN
 # ============================================================
 
-def predict_audio(model, device, window, threshold):
-    tensor = torch.from_numpy(
-        np.ascontiguousarray(window, dtype=np.float32)
-    ).unsqueeze(0).to(device)
-
-    with torch.inference_mode():
-        output = model(tensor)
-
-        if isinstance(output, (tuple, list)):
-            logits = output[1]
-        else:
-            logits = output
-
-        if logits.shape != (1, 2):
-            raise ValueError(
-                f"Logits không hợp lệ: {logits.shape}"
-            )
-
-        probs = torch.softmax(logits, dim=1)[0]
-
-        spoof = float(probs[0].item())
-        bonafide = float(probs[1].item())
-
-    if threshold is None:
-        # Checkpoint gốc chưa có ngưỡng Dev đã xác minh.
-        label = "CHƯA HIỆU CHỈNH NGƯỠNG"
-    else:
-        label = (
-            "BONAFIDE"
-            if bonafide >= threshold
-            else "SPOOF"
-        )
-
-    return {
-        "label": label,
-        "bonafide": bonafide,
-        "spoof": spoof,
-        "threshold": threshold,
-    }
+def decision_settings(info, checkpoint, profile):
+    if info.get("stage4"):
+        if checkpoint.get("score_type") != "logit_margin" or checkpoint.get("label_map") != {"spoof": 0, "bonafide": 1}:
+            raise ValueError("Metadata Stage 4 không hợp lệ")
+        key = {"Đa ngôn ngữ": "pooled_threshold", "Tiếng Anh": "en_threshold", "Tiếng Việt": "vi_threshold"}[profile]
+        return float(checkpoint["dev_metrics"][key]), "logit_margin"
+    return info["threshold"], "bonafide_softmax_probability"
 
 
-def run_model(model_name, window):
+def run_model(model_name, window, profile="Đa ngôn ngữ"):
     info = MODEL_OPTIONS[model_name]
     path = info["path"]
 
@@ -362,12 +325,9 @@ def run_model(model_name, window):
 
     start_time = perf_counter()
 
-    result = predict_audio(
-        model,
-        device,
-        window,
-        info["threshold"],
-    )
+    threshold, score_type = decision_settings(info, checkpoint, profile)
+    result = predict(model, device, window, threshold, score_type)
+    result["threshold_profile"] = profile if info.get("stage4") else "legacy"
 
     result["inference_time"] = (
         perf_counter() - start_time
@@ -467,6 +427,7 @@ with st.sidebar:
         index=0,
     )
 
+    profile = st.selectbox("Ngưỡng Stage 4", ["Đa ngôn ngữ", "Tiếng Anh", "Tiếng Việt"])
     model_info = MODEL_OPTIONS[selected_model]
 
     st.caption(model_info["description"])
@@ -484,9 +445,16 @@ with st.sidebar:
         st.write("Input: 64.600 samples")
         st.write("Nhãn: 0=SPOOF, 1=BONAFIDE")
 
-        if model_info["threshold"] is None:
+        if model_info.get("stage4"):
+            try:
+                _, _, ckpt = load_model(str(model_info["path"]), checkpoint_version(model_info["path"]))
+                threshold, _ = decision_settings(model_info, ckpt, profile)
+                st.write("Logit margin threshold:", round(threshold, 6))
+            except Exception as exc:
+                st.error(str(exc))
+        elif model_info["threshold"] is None:
             st.warning(
-                "Mô hình gốc chưa có threshold "
+                "Checkpoint chưa có threshold "
                 "được hiệu chỉnh trên Dev."
             )
         else:
@@ -686,6 +654,7 @@ with tab_analyze:
                 signature = (
                     hashlib.sha256(payload).hexdigest(),
                     selected_model,
+                    profile,
                     round(segment_start, 4),
                 )
 
@@ -697,6 +666,7 @@ with tab_analyze:
                         result = run_model(
                             selected_model,
                             window,
+                            profile,
                         )
 
                     result.update({
@@ -751,7 +721,7 @@ with tab_analyze:
 
                 else:
                     st.warning(
-                        "Mô hình gốc chưa có ngưỡng "
+                        "Checkpoint chưa có ngưỡng "
                         "phân loại được hiệu chỉnh. "
                         "Chỉ hiển thị điểm hai lớp."
                     )
@@ -802,6 +772,10 @@ with tab_analyze:
                         "Threshold:",
                         result["threshold"],
                     )
+
+                st.write("Score type:", result.get("score_type"))
+                st.write("Logit margin:", result.get("score"))
+                st.write("Threshold profile:", result.get("threshold_profile"))
 
                 st.download_button(
                     "📥 Xuất kết quả JSON",
@@ -863,7 +837,7 @@ with tab_compare:
                     continue
 
                 try:
-                    output = run_model(name, window)
+                    output = run_model(name, window, profile)
 
                     rows.append({
                         "Mô hình": name,
@@ -890,6 +864,7 @@ with tab_compare:
             "signature": (
                 hashlib.sha256(payload).hexdigest(),
                 round(segment_start, 4),
+                profile,
             ),
             "rows": rows,
         }
@@ -900,6 +875,7 @@ with tab_compare:
         compare_signature = (
             hashlib.sha256(payload).hexdigest(),
             round(segment_start, 4),
+            profile,
         )
 
         if comparison["signature"] == compare_signature:
@@ -914,10 +890,8 @@ with tab_compare:
             )
 
             st.caption(
-                "Các ngưỡng Stage 1–3 được lấy "
-                "từ tập Dev tiếng Việt. "
-                "Điểm của mô hình gốc chỉ mang "
-                "tính tham khảo khi chưa hiệu chỉnh."
+                "Stage 4 dùng logit margin và ngưỡng Dev theo chế độ đã chọn. "
+                "Stage 2–3 giữ ngưỡng softmax cũ; checkpoint chưa xác minh ngưỡng chỉ hiển thị điểm."
             )
 
 

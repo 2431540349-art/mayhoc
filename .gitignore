@@ -39,3 +39,13 @@ project_inspection.txt
 !checkpoints/
 !checkpoints/aasist_vn_best.pt
 !checkpoints/aasist_vn_finetuned_best.pt
+
+.venv/
+.cache/
+__pycache__/
+*.pyc
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+dataset_vn/
+backup_before_stage4*/

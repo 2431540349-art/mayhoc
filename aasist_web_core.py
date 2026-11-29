@@ -1,7 +1,6 @@
 """Audio I/O and AASIST inference. Label convention: 0=SPOOF, 1=BONAFIDE.
 
-Stage 1/2/3 Kaggle evaluation thresholds are probabilities of class 1,
-NOT differences between the two logits.
+Legacy probability thresholds and Stage 4 logit-margin thresholds are distinct.
 """
 from io import BytesIO
 from pathlib import Path
@@ -102,10 +101,12 @@ def load_aasist(config_text, checkpoint_path):
     return model, device, info
 
 
-def predict(model, device, window, threshold=0.5):
+def predict(model, device, window, threshold=0.5, score_type="bonafide_softmax_probability"):
     import torch
-    threshold = float(threshold)
-    if not 0 <= threshold <= 1:
+    threshold = None if threshold is None else float(threshold)
+    if score_type not in ("logit_margin", "bonafide_softmax_probability"):
+        raise ValueError("Unknown score type")
+    if threshold is not None and (not np.isfinite(threshold) or (score_type != "logit_margin" and not 0 <= threshold <= 1)):
         raise ValueError('Ngưỡng xác suất Bonafide phải nằm trong [0, 1].')
     x = torch.from_numpy(np.ascontiguousarray(window, dtype=np.float32)).unsqueeze(0).to(device)
     with torch.inference_mode():
@@ -117,5 +118,6 @@ def predict(model, device, window, threshold=0.5):
         score = (logits[0, 1] - logits[0, 0]).item()
     return {'spoof': float(probs[0]), 'bonafide': float(probs[1]),
             'score': float(score), 'threshold': threshold,
-            'score_type': 'bonafide_softmax_probability',
-            'label': 'BONAFIDE' if float(probs[1]) >= threshold else 'SPOOF'}
+            'score_type': score_type,
+            'label': ('CHƯA HIỆU CHỈNH NGƯỠNG' if threshold is None else
+                      'BONAFIDE' if (score if score_type == 'logit_margin' else float(probs[1])) >= threshold else 'SPOOF')}

@@ -1,0 +1,21 @@
+{
+    "stage": 4,
+    "seed": 42,
+    "architecture": "AASIST",
+    "initial_checkpoint": "/kaggle/input/datasets/camtein/aasist-final-epoch6/aasist_vn_best.pt",
+    "train_samples": 89348,
+    "dev_samples": 35281,
+    "eval_samples": 81674,
+    "epochs": 3,
+    "batch_size": 16,
+    "learning_rate": 1e-05,
+    "weight_decay": 0.0001,
+    "optimizer": "AdamW",
+    "scheduler": "CosineAnnealingLR",
+    "loss": "Language-Class Weighted CrossEntropy",
+    "mixed_precision": true,
+    "sample_rate": 16000,
+    "input_samples": 64600,
+    "score_type": "logit_margin",
+    "selection_metric": "macro_dev_eer"
+}

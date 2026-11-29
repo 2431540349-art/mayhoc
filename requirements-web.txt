@@ -1,7 +1,8 @@
-# Install alongside the existing AASIST project's dependencies.
 streamlit>=1.54,<2
 numpy>=1.24
 soundfile>=0.12
 librosa>=0.10
 matplotlib>=3.7
 torch>=2.1
+scipy>=1.10
+pandas>=2.0
