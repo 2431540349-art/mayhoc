@@ -39,3 +39,4 @@ project_inspection.txt
 !checkpoints/
 !checkpoints/aasist_vn_best.pt
 !checkpoints/aasist_vn_finetuned_best.pt
+.venv311/
